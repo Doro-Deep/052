@@ -341,10 +341,12 @@ class Scheduler:
                 classifications = self.log_classifier.classify_batch(all_log_entries)
                 result.classifications = classifications
                 
-                # 规则匹配
+                # 规则匹配（使用新的流式接口）
+                # match_batch_stream 返回 List[Tuple[LogEntry, List[MatchResult]]]
+                # 不依赖文件路径和行号，适合流式日志场景
                 if rules:
-                    match_dict = self.rule_matcher.match_batch(rules, all_log_entries, classifications)
-                    for matches in match_dict.values():
+                    match_list = self.rule_matcher.match_batch_stream(rules, all_log_entries, classifications)
+                    for log_entry, matches in match_list:
                         result.match_results.extend(matches)
                         result.rules_matched += len(matches)
                         

@@ -7,18 +7,25 @@ Log Reader Module
 - 支持自动识别日志格式
 - 支持自定义日志格式解析
 - 支持增量读取（只读取新增内容）
+
+重构说明：
+- 为 LogEntry 添加 entry_id 字段，支持流式日志场景
+- 使用 constants.LOG_LEVEL_VALUES 统一日志级别定义
 """
 
 import os
 import re
 import json
 import glob
+import uuid
 import logging
 from typing import Dict, Any, List, Optional, Iterator
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from datetime import datetime
 from pathlib import Path
+
+from ..constants import LOG_LEVEL_VALUES
 
 
 class LogFormat(Enum):
@@ -37,11 +44,18 @@ class LogEntry:
     日志条目数据类
     
     表示解析后的单条日志记录，包含所有解析出的字段
+    
+    重构说明：
+    - 添加 entry_id 字段：唯一标识符，支持流式日志场景
+    - 流式日志可能没有 source_file 和 line_number，但有 entry_id
     """
+    # 唯一标识符（用于流式日志场景）
+    entry_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    
     # 基础字段
-    raw_line: str                    # 原始日志行
-    source_file: str                 # 来源文件路径
-    line_number: int                 # 行号
+    raw_line: str = ""               # 原始日志行
+    source_file: str = ""            # 来源文件路径（流式日志可能为空）
+    line_number: int = 0             # 行号（流式日志可能为0）
     
     # 解析字段
     timestamp: Optional[datetime] = None    # 时间戳
@@ -81,19 +95,34 @@ class LogEntry:
         
         Returns:
             int: 级别数值，越大越严重
+            
+        重构说明：
+        - 使用 constants.LOG_LEVEL_VALUES 统一日志级别定义
+        - 避免重复定义，便于统一维护
         """
-        level_map = {
-            "DEBUG": 0,
-            "INFO": 1,
-            "NOTICE": 2,
-            "WARNING": 3,
-            "WARN": 3,
-            "ERROR": 4,
-            "CRITICAL": 5,
-            "FATAL": 5,
-            "UNKNOWN": -1
-        }
-        return level_map.get(self.level.upper(), -1)
+        return LOG_LEVEL_VALUES.get(self.level.upper(), -1)
+    
+    def get_identifier(self) -> str:
+        """
+        获取日志条目的唯一标识符
+        
+        优先使用 entry_id，如果没有则使用 source_file:line_number
+        
+        Returns:
+            str: 唯一标识符
+            
+        重构说明：
+        - 支持流式日志场景：流式日志有 entry_id 但可能没有 source_file/line_number
+        - 保持向后兼容：传统文件日志可以使用 source_file:line_number
+        """
+        if self.entry_id:
+            return self.entry_id
+        
+        if self.source_file:
+            return f"{self.source_file}:{self.line_number}"
+        
+        # 如果都没有，使用 raw_line 的哈希
+        return str(hash(self.raw_line)) & 0xffffffff
 
 
 class LogReader:

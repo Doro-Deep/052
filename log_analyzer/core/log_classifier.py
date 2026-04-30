@@ -7,16 +7,22 @@ Log Classification Module
 - 日志内容分类（系统、网络、数据库、应用等）
 - 日志来源分类
 - 提供分类统计功能
+
+重构说明：
+- 使用 constants.py 中统一的 LOG_LEVEL_VALUES 定义
+- 避免重复定义，便于统一维护
 """
 
 import re
 import logging
+import warnings
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 from collections import defaultdict
 
 from .log_reader import LogEntry
+from ..constants import LogLevel, LOG_LEVEL_VALUES
 
 
 class LogCategory(Enum):
@@ -49,20 +55,30 @@ class LogClassifier:
     
     负责对日志进行分级和分类，
     包括级别识别、内容分类、来源分类等。
+    
+    重构说明：
+    - 使用 constants.LOG_LEVEL_VALUES 作为唯一的日志级别定义
+    - 保持 LEVEL_VALUES 属性用于向后兼容（标记为弃用）
     """
     
-    # 日志级别数值映射
-    LEVEL_VALUES = {
-        'DEBUG': 0,
-        'INFO': 1,
-        'NOTICE': 2,
-        'WARNING': 3,
-        'WARN': 3,
-        'ERROR': 4,
-        'CRITICAL': 5,
-        'FATAL': 5,
-        'UNKNOWN': -1
-    }
+    @property
+    def LEVEL_VALUES(self) -> Dict[str, int]:
+        """
+        日志级别数值映射（向后兼容）
+        
+        注意：新代码应直接使用 constants.LOG_LEVEL_VALUES
+        此属性保留用于向后兼容，将在未来版本中移除
+        """
+        warnings.warn(
+            "LogClassifier.LEVEL_VALUES 已弃用，请直接使用 constants.LOG_LEVEL_VALUES",
+            DeprecationWarning,
+            stacklevel=2
+        )
+        return LOG_LEVEL_VALUES.copy()
+    
+    # 类变量（用于向后兼容，不推荐直接访问）
+    # 新代码应使用 constants.LOG_LEVEL_VALUES
+    _LEVEL_VALUES = LOG_LEVEL_VALUES
     
     # 分类关键词映射
     CATEGORY_KEYWORDS = {
@@ -171,8 +187,8 @@ class LogClassifier:
         level = log_entry.level.upper() if log_entry.level else 'UNKNOWN'
         
         # 如果解析出的级别是已知的，直接使用
-        if level in self.LEVEL_VALUES:
-            return level, self.LEVEL_VALUES[level]
+        if level in LOG_LEVEL_VALUES:
+            return level, LOG_LEVEL_VALUES[level]
         
         # 尝试从消息中识别级别
         message = log_entry.message.upper()
@@ -190,10 +206,10 @@ class LogClassifier:
         for level_name, keywords in level_keywords:
             for keyword in keywords:
                 if keyword in message or keyword in raw_line:
-                    return level_name, self.LEVEL_VALUES[level_name]
+                    return level_name, LOG_LEVEL_VALUES[level_name]
         
         # 默认级别
-        return 'UNKNOWN', self.LEVEL_VALUES['UNKNOWN']
+        return 'UNKNOWN', LOG_LEVEL_VALUES['UNKNOWN']
     
     def classify_category(self, log_entry: LogEntry) -> tuple:
         """
@@ -310,7 +326,7 @@ class LogClassifier:
         # 如果日志条目中已经有解析出的级别，优先使用
         if log_entry.level and log_entry.level.upper() != 'UNKNOWN':
             level = log_entry.level.upper()
-            level_value = self.LEVEL_VALUES.get(level, -1)
+            level_value = LOG_LEVEL_VALUES.get(level, -1)
         
         return ClassificationResult(
             log_entry=log_entry,
@@ -395,7 +411,7 @@ class LogClassifier:
         Returns:
             List[ClassificationResult]: 过滤后的结果
         """
-        min_value = self.LEVEL_VALUES.get(min_level.upper(), -1)
+        min_value = LOG_LEVEL_VALUES.get(min_level.upper(), -1)
         
         return [
             result for result in classification_results

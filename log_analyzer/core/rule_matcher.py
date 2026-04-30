@@ -338,7 +338,13 @@ class RuleMatcher:
     def match_batch(self, rules: List[Rule], log_entries: List[LogEntry],
                     classifications: List[ClassificationResult] = None) -> Dict[str, List[MatchResult]]:
         """
-        批量匹配日志
+        批量匹配日志（保持向后兼容）
+        
+        重构说明：
+        - 原实现：使用 source_file:line_number 作为键
+        - 问题：流式日志没有固定文件路径和行号
+        - 修复：使用 log_entry.get_identifier() 作为键
+        - 新代码建议使用 match_batch_stream() 方法
         
         Args:
             rules: 规则列表
@@ -348,6 +354,13 @@ class RuleMatcher:
         Returns:
             Dict[str, List[MatchResult]]: 以日志条目标识为键的匹配结果字典
         """
+        import warnings
+        warnings.warn(
+            "match_batch() 已弃用，建议使用 match_batch_stream()",
+            DeprecationWarning,
+            stacklevel=2
+        )
+        
         results = {}
         
         for i, log_entry in enumerate(log_entries):
@@ -357,15 +370,63 @@ class RuleMatcher:
             
             matched = self.match_all_rules(rules, log_entry, classification)
             if matched:
-                # 使用文件路径和行号作为键
-                key = f"{log_entry.source_file}:{log_entry.line_number}"
+                # 使用日志条目的唯一标识符作为键
+                # 支持流式日志：优先使用 entry_id，其次使用 source_file:line_number
+                key = log_entry.get_identifier()
                 results[key] = matched
+        
+        return results
+    
+    def match_batch_stream(self, rules: List[Rule], log_entries: List[LogEntry],
+                           classifications: List[ClassificationResult] = None) -> List[tuple]:
+        """
+        批量匹配日志（流式友好版本）
+        
+        重构说明：
+        - 新的流式接口，返回列表而非字典
+        - 每个元素是 (log_entry, match_results) 元组
+        - 不需要使用文件路径和行号作为键
+        - 适合流式日志场景（没有固定文件路径和行号）
+        
+        Args:
+            rules: 规则列表
+            log_entries: 日志条目列表
+            classifications: 分类结果列表（可选，需与log_entries一一对应）
+            
+        Returns:
+            List[Tuple[LogEntry, List[MatchResult]]]: 
+                每个匹配成功的日志条目及其匹配结果的列表
+                只包含匹配成功的条目
+        """
+        results = []
+        
+        for i, log_entry in enumerate(log_entries):
+            classification = None
+            if classifications and i < len(classifications):
+                classification = classifications[i]
+            
+            matched = self.match_all_rules(rules, log_entry, classification)
+            if matched:
+                # 返回 (日志条目, 匹配结果) 元组
+                # 不依赖文件路径和行号，适合流式日志
+                results.append((log_entry, matched))
         
         return results
     
     def highlight_matches(self, text: str, match_results: List[MatchResult]) -> str:
         """
-        高亮显示匹配的文本
+        高亮显示匹配的文本（重构版）
+        
+        问题分析：
+        - 原始实现：从后往前替换，但匹配位置基于原始文本
+        - 问题：如果替换后的字符串长度变化（如添加ANSI颜色码），
+          重叠匹配会导致位置错乱
+        - 例如：文本 "ABCDE" 中匹配 (0,3) 和 (2,5)，即使从后往前替换也会出错
+        
+        重构方案：
+        1. 收集所有有效的替换区间
+        2. 合并重叠区间，避免位置冲突
+        3. 使用片段构建法：按顺序构建结果字符串，无需偏移量计算
         
         Args:
             text: 原始文本
@@ -383,21 +444,59 @@ class RuleMatcher:
         if not match_results:
             return text
         
-        # 按匹配位置排序
-        sorted_matches = sorted(
-            [r for r in match_results if r.match_position],
-            key=lambda x: x.match_position[0] if x.match_position else 0,
-            reverse=True
-        )
-        
-        result = text
-        for match_result in sorted_matches:
+        # 1. 收集所有有效的匹配区间
+        intervals = []  # List[Tuple[int, int]] - (start, end)
+        for match_result in match_results:
             if not match_result.match_position:
                 continue
             
             start, end = match_result.match_position
-            matched_text = result[start:end]
+            # 验证位置有效性
+            if start < 0 or end > len(text) or start >= end:
+                continue
             
+            intervals.append((start, end))
+        
+        if not intervals:
+            return text
+        
+        # 2. 合并重叠的区间（相邻区间不合并）
+        # 按起始位置排序
+        intervals.sort(key=lambda x: x[0])
+        
+        merged = []
+        for start, end in intervals:
+            if not merged:
+                merged.append([start, end])
+                continue
+            
+            last_start, last_end = merged[-1]
+            
+            # 检查是否重叠（注意：使用 < 而不是 <=）
+            # 重叠：start < last_end（共享字符，如 (0,3) 和 (2,5)）
+            # 相邻：start == last_end（不共享字符，如 (0,2) 和 (2,4)）
+            if start < last_end:
+                # 合并：更新结束位置为两者的最大值
+                merged[-1][1] = max(last_end, end)
+            else:
+                # 不重叠或相邻，添加新区间
+                merged.append([start, end])
+        
+        # 转换为tuple
+        merged_intervals = [(s, e) for s, e in merged]
+        
+        # 3. 使用片段构建法构建结果
+        # 按顺序遍历文本，在需要高亮的地方插入高亮标记
+        result_parts = []
+        current_pos = 0
+        
+        for start, end in merged_intervals:
+            # 添加当前位置到start的普通文本
+            if start > current_pos:
+                result_parts.append(text[current_pos:start])
+            
+            # 提取并高亮匹配的文本
+            matched_text = text[start:end]
             if has_colorama:
                 # 使用红色高亮显示匹配的文本
                 highlighted = f"{Fore.RED}{Style.BRIGHT}{matched_text}{Style.RESET_ALL}"
@@ -405,9 +504,15 @@ class RuleMatcher:
                 # 如果没有colorama，使用方括号标记
                 highlighted = f"[{matched_text}]"
             
-            result = result[:start] + highlighted + result[end:]
+            result_parts.append(highlighted)
+            current_pos = end
         
-        return result
+        # 添加剩余的普通文本
+        if current_pos < len(text):
+            result_parts.append(text[current_pos:])
+        
+        # 拼接所有部分
+        return ''.join(result_parts)
     
     def get_match_statistics(self, match_results: List[MatchResult]) -> Dict[str, Any]:
         """

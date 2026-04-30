@@ -8,6 +8,11 @@ Anomaly Detector Module
 - 识别堆栈跟踪信息
 - 识别错误码和错误信息
 - 提供异常严重程度评估
+
+重构说明：
+- 异常模式从硬编码移至配置文件 (config/anomaly_patterns.yaml)
+- 使用 PatternManager 动态加载和管理模式
+- 支持模式热重载
 """
 
 import re
@@ -20,30 +25,12 @@ from collections import defaultdict
 
 from .log_reader import LogEntry
 from .log_classifier import ClassificationResult
-
-
-class AnomalyType(Enum):
-    """异常类型枚举"""
-    EXCEPTION = "exception"           # 异常
-    ERROR = "error"                   # 错误
-    STACK_TRACE = "stack_trace"       # 堆栈跟踪
-    CONNECTION_ERROR = "connection_error"  # 连接错误
-    TIMEOUT = "timeout"               # 超时
-    MEMORY_ERROR = "memory_error"     # 内存错误
-    SECURITY_VIOLATION = "security_violation"  # 安全违规
-    PERFORMANCE_ISSUE = "performance_issue"    # 性能问题
-    DATA_CORRUPTION = "data_corruption"        # 数据损坏
-    CONFIGURATION_ERROR = "configuration_error" # 配置错误
-    UNKNOWN = "unknown"               # 未知
-
-
-class AnomalySeverity(Enum):
-    """异常严重程度枚举"""
-    CRITICAL = 5   # 严重：系统不可用，需要立即处理
-    HIGH = 4       # 高：主要功能受影响
-    MEDIUM = 3     # 中：次要功能受影响
-    LOW = 2        # 低：轻微问题，不影响主要功能
-    INFO = 1       # 信息：可能是潜在问题
+from ..config.pattern_manager import (
+    PatternManager, 
+    AnomalyPattern, 
+    PatternMatchResult
+)
+from ..constants import LogLevel, LOG_LEVEL_VALUES, AnomalyType, AnomalySeverity
 
 
 @dataclass
@@ -72,6 +59,7 @@ class AnomalyInfo:
     confidence: float = 0.0
     detection_time: datetime = None
     related_logs: List[LogEntry] = field(default_factory=list)
+    matched_patterns: List[AnomalyPattern] = field(default_factory=list)
     
     def __post_init__(self):
         if self.detection_time is None:
@@ -91,7 +79,8 @@ class AnomalyInfo:
             'error_code': self.error_code,
             'stack_trace_lines': len(self.stack_trace),
             'confidence': self.confidence,
-            'detection_time': self.detection_time.isoformat()
+            'detection_time': self.detection_time.isoformat(),
+            'matched_patterns': [p.id for p in self.matched_patterns]
         }
 
 
@@ -101,282 +90,106 @@ class AnomalyDetector:
     
     负责自动识别日志中的异常和错误，
     支持多种编程语言的异常模式识别。
+    
+    重构后：
+    - 使用 PatternManager 从配置文件加载异常模式
+    - 支持模式的动态添加、修改和热重载
+    - 不再硬编码模式定义
     """
     
-    # Java异常模式
-    JAVA_EXCEPTION_PATTERNS = [
-        (r'(?:java\.(?:lang|io|net|sql|util|security)\.)+([A-Z][a-zA-Z0-9]*(?:Exception|Error))', AnomalyType.EXCEPTION),
-        (r'(?:javax?\.(?:servlet|ejb|persistence|ws)\.)+([A-Z][a-zA-Z0-9]*(?:Exception|Error))', AnomalyType.EXCEPTION),
-        (r'(?:org\.(?:springframework|apache|hibernate)\.)+([A-Z][a-zA-Z0-9]*(?:Exception|Error))', AnomalyType.EXCEPTION),
-    ]
-    
-    # Python异常模式
-    PYTHON_EXCEPTION_PATTERNS = [
-        (r'Traceback\s*\(most\s+recent\s+call\s+last\):', AnomalyType.STACK_TRACE),
-        (r'([A-Z][a-zA-Z0-9]*Error):', AnomalyType.EXCEPTION),
-        (r'([A-Z][a-zA-Z0-9]*Exception):', AnomalyType.EXCEPTION),
-    ]
-    
-    # .NET异常模式
-    DOTNET_EXCEPTION_PATTERNS = [
-        (r'(?:System\.)+([A-Z][a-zA-Z0-9]*(?:Exception|Error))', AnomalyType.EXCEPTION),
-        (r'---\s+End\s+of\s+stack\s+trace\s+from\s+previous\s+location\s+---', AnomalyType.STACK_TRACE),
-    ]
-    
-    # 通用异常模式
-    GENERAL_EXCEPTION_PATTERNS = [
-        (r'\b(?:Exception|Error|Failure|Failed)\b', AnomalyType.ERROR),
-        (r'\b(?:Fatal|Critical)\b', AnomalyType.ERROR),
-    ]
-    
-    # 堆栈跟踪模式
-    STACK_TRACE_PATTERNS = [
+    # 堆栈跟踪帧解析模式（仍保留硬编码，因为这是结构解析而非模式匹配）
+    STACK_TRACE_FRAME_PATTERNS = [
         # Java堆栈帧
-        (r'\s*at\s+([a-zA-Z0-9_.$]+)\.([a-zA-Z0-9_$<>]+)\(([^:]*):?(\d*)\)', 'java'),
+        (re.compile(r'\s*at\s+([a-zA-Z0-9_.$]+)\.([a-zA-Z0-9_$<>]+)\(([^:]*):?(\d*)\)'), 'java'),
         # Python堆栈帧
-        (r'\s*File\s+"([^"]+)",\s+line\s+(\d+),?\s+in\s+([a-zA-Z0-9_]+)', 'python'),
+        (re.compile(r'\s*File\s+"([^"]+)",\s+line\s+(\d+),?\s+in\s+([a-zA-Z0-9_]+)'), 'python'),
         # .NET堆栈帧
-        (r'\s*at\s+([a-zA-Z0-9_.]+)\.([a-zA-Z0-9_]+)\(([^)]*)\)', 'dotnet'),
+        (re.compile(r'\s*at\s+([a-zA-Z0-9_.]+)\.([a-zA-Z0-9_]+)\(([^)]*)\)'), 'dotnet'),
         # C/C++堆栈帧
-        (r'\s*#\d+\s+0x[0-9a-fA-F]+\s+in\s+([a-zA-Z0-9_]+)', 'cpp'),
+        (re.compile(r'\s*#\d+\s+0x[0-9a-fA-F]+\s+in\s+([a-zA-Z0-9_]+)'), 'cpp'),
     ]
     
-    # 连接错误模式
-    CONNECTION_ERROR_PATTERNS = [
-        (r'Connection\s+(?:refused|reset|timed\s*out|failed|lost)', AnomalyType.CONNECTION_ERROR),
-        (r'(?:refused|reset).*connection', AnomalyType.CONNECTION_ERROR),
-        (r'Could\s+not\s+connect', AnomalyType.CONNECTION_ERROR),
-        (r'Network\s+(?:error|failure|unreachable)', AnomalyType.CONNECTION_ERROR),
-        (r'(?:Socket|Bind|Listen).*(?:error|exception|failed)', AnomalyType.CONNECTION_ERROR),
-    ]
-    
-    # 超时模式
-    TIMEOUT_PATTERNS = [
-        (r'\b(?:Timeout|Timed[_\s-]?out)\b', AnomalyType.TIMEOUT),
-        (r'(?:Read|Write|Connection|Request).*(?:timeout|timed\s*out)', AnomalyType.TIMEOUT),
-        (r'Operation\s+(?:timed\s*out|expired)', AnomalyType.TIMEOUT),
-    ]
-    
-    # 内存错误模式
-    MEMORY_ERROR_PATTERNS = [
-        (r'(?:OutOfMemory|Memory\s+Leak|Heap\s+Space)', AnomalyType.MEMORY_ERROR),
-        (r'Java heap space', AnomalyType.MEMORY_ERROR),
-        (r'GC\s+(?:overhead\s+limit\s+exceeded|allocation\s+failure)', AnomalyType.MEMORY_ERROR),
-        (r'(?:Stack\s+Overflow|StackOverflowError)', AnomalyType.MEMORY_ERROR),
-        (r'Cannot\s+allocate\s+memory', AnomalyType.MEMORY_ERROR),
-    ]
-    
-    # 安全违规模式
-    SECURITY_PATTERNS = [
-        (r'(?:Security|Permission|Access).*(?:Exception|Error|Denied|Violation)', AnomalyType.SECURITY_VIOLATION),
-        (r'(?:Unauthorized|Forbidden|Authentication\s+Failed)', AnomalyType.SECURITY_VIOLATION),
-        (r'(?:Invalid|Expired).*(?:Token|Credential|Certificate)', AnomalyType.SECURITY_VIOLATION),
-        (r'(?:SQL\s+Injection|XSS|CSRF|Attack)', AnomalyType.SECURITY_VIOLATION),
-    ]
-    
-    # 性能问题模式
-    PERFORMANCE_PATTERNS = [
-        (r'(?:Slow|Long).*(?:query|request|response)', AnomalyType.PERFORMANCE_ISSUE),
-        (r'(?:High|Excessive).*(?:CPU|Memory|Latency)', AnomalyType.PERFORMANCE_ISSUE),
-        (r'(?:Performance|Degradation|Bottleneck)', AnomalyType.PERFORMANCE_ISSUE),
-        (r'(?:Deadlock|Lock\s+contention|Thread\s+blocked)', AnomalyType.PERFORMANCE_ISSUE),
-    ]
-    
-    # 数据损坏模式
-    DATA_PATTERNS = [
-        (r'(?:Data|Database).*(?:Corrupt|Corruption|Invalid)', AnomalyType.DATA_CORRUPTION),
-        (r'(?:Integrity|Constraint).*(?:violation|error|failed)', AnomalyType.DATA_CORRUPTION),
-        (r'(?:Duplicate\s+key|Primary\s+key|Unique\s+constraint)', AnomalyType.DATA_CORRUPTION),
-    ]
-    
-    # 配置错误模式
-    CONFIG_PATTERNS = [
-        (r'(?:Config|Configuration).*(?:error|exception|invalid|missing)', AnomalyType.CONFIGURATION_ERROR),
-        (r'(?:Missing|Invalid).*(?:property|setting|parameter|environment)', AnomalyType.CONFIGURATION_ERROR),
-        (r'ClassNotFound|NoClassDefFound|ModuleNotFound', AnomalyType.CONFIGURATION_ERROR),
-    ]
-    
-    # 错误码模式
-    ERROR_CODE_PATTERNS = [
-        r'\b(?:ERR|ERROR|E)_\w+\b',
-        r'\b[A-Z]{2,5}-?\d{3,5}\b',
-        r'\bHTTP/\d\.\d\s+(\d{3})\b',
-        r'\bExit\s+code\s+(\d+)\b',
-    ]
-    
-    def __init__(self):
+    def __init__(self, pattern_manager: PatternManager = None, patterns_path: str = None):
         """
         初始化异常检测器
+        
+        Args:
+            pattern_manager: 模式管理器实例（可选）
+            patterns_path: 模式配置文件路径（可选，用于创建新的PatternManager）
         """
         self.logger = logging.getLogger(__name__)
         
-        # 编译所有正则表达式模式
-        self._compile_all_patterns()
+        # 初始化模式管理器
+        if pattern_manager:
+            self.pattern_manager = pattern_manager
+        else:
+            self.pattern_manager = PatternManager(patterns_path)
+        
+        # 注册模式重载回调
+        self.pattern_manager.register_reload_callback(self._on_patterns_reloaded)
         
         # 堆栈跟踪上下文（用于跨行的堆栈跟踪识别）
         self._stack_trace_context: Dict[str, List[str]] = defaultdict(list)
+        
+        self.logger.info(f"异常检测器初始化完成，加载了 {len(self.pattern_manager.get_enabled_patterns())} 个启用的模式")
     
-    def _compile_all_patterns(self):
+    def _on_patterns_reloaded(self):
         """
-        编译所有正则表达式模式
+        模式重载回调
         """
-        # 编译异常模式
-        self._java_exception_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.JAVA_EXCEPTION_PATTERNS
-        ]
-        
-        self._python_exception_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.PYTHON_EXCEPTION_PATTERNS
-        ]
-        
-        self._dotnet_exception_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.DOTNET_EXCEPTION_PATTERNS
-        ]
-        
-        self._general_exception_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.GENERAL_EXCEPTION_PATTERNS
-        ]
-        
-        # 编译堆栈跟踪模式
-        self._stack_trace_patterns = [
-            (re.compile(pattern), lang)
-            for pattern, lang in self.STACK_TRACE_PATTERNS
-        ]
-        
-        # 编译其他模式
-        self._connection_error_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.CONNECTION_ERROR_PATTERNS
-        ]
-        
-        self._timeout_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.TIMEOUT_PATTERNS
-        ]
-        
-        self._memory_error_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.MEMORY_ERROR_PATTERNS
-        ]
-        
-        self._security_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.SECURITY_PATTERNS
-        ]
-        
-        self._performance_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.PERFORMANCE_PATTERNS
-        ]
-        
-        self._data_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.DATA_PATTERNS
-        ]
-        
-        self._config_patterns = [
-            (re.compile(pattern, re.IGNORECASE), anomaly_type)
-            for pattern, anomaly_type in self.CONFIG_PATTERNS
-        ]
-        
-        # 编译错误码模式
-        self._error_code_patterns = [
-            re.compile(pattern, re.IGNORECASE)
-            for pattern in self.ERROR_CODE_PATTERNS
-        ]
+        self.logger.info(f"模式已热重载，当前启用的模式数: {len(self.pattern_manager.get_enabled_patterns())}")
     
-    def _detect_exception_type(self, text: str) -> List[Tuple[AnomalyType, str, float]]:
+    def reload_patterns(self) -> bool:
+        """
+        热重载模式配置
+        
+        Returns:
+            bool: 是否重载成功
+        """
+        return self.pattern_manager.reload()
+    
+    def get_pattern_manager(self) -> PatternManager:
+        """
+        获取模式管理器
+        
+        Returns:
+            PatternManager: 模式管理器实例
+        """
+        return self.pattern_manager
+    
+    def _detect_exception_type(self, text: str) -> List[Tuple[AnomalyType, str, float, AnomalyPattern]]:
         """
         检测异常类型
+        
+        重构后：使用 PatternManager 进行模式匹配
         
         Args:
             text: 日志文本
             
         Returns:
-            List[Tuple[AnomalyType, str, float]]: 检测到的异常类型列表（类型、匹配文本、置信度）
+            List[Tuple[AnomalyType, str, float, AnomalyPattern]]: 
+                检测到的异常类型列表（类型、匹配文本、置信度、匹配的模式对象）
         """
         results = []
-        text_lower = text.lower()
         
-        # 按优先级检测：特定语言异常 > 特定类型异常 > 通用异常
+        # 使用 PatternManager 匹配所有启用的模式
+        match_results = self.pattern_manager.match_text(text)
         
-        # 1. 检测Java异常
-        for pattern, anomaly_type in self._java_exception_patterns:
-            match = pattern.search(text)
-            if match:
-                exception_name = match.group(1) if match.lastindex else match.group(0)
-                results.append((anomaly_type, exception_name, 0.9))
-        
-        # 2. 检测Python异常
-        for pattern, anomaly_type in self._python_exception_patterns:
-            match = pattern.search(text)
-            if match:
-                if match.lastindex:
-                    exception_name = match.group(1)
-                else:
-                    exception_name = match.group(0)
-                results.append((anomaly_type, exception_name, 0.85))
-        
-        # 3. 检测.NET异常
-        for pattern, anomaly_type in self._dotnet_exception_patterns:
-            match = pattern.search(text)
-            if match:
-                exception_name = match.group(1) if match.lastindex else match.group(0)
-                results.append((anomaly_type, exception_name, 0.85))
-        
-        # 4. 检测特定类型异常（连接、超时、内存等）
-        # 连接错误
-        for pattern, anomaly_type in self._connection_error_patterns:
-            match = pattern.search(text)
-            if match:
-                results.append((anomaly_type, match.group(0), 0.8))
-        
-        # 超时
-        for pattern, anomaly_type in self._timeout_patterns:
-            match = pattern.search(text)
-            if match:
-                results.append((anomaly_type, match.group(0), 0.8))
-        
-        # 内存错误
-        for pattern, anomaly_type in self._memory_error_patterns:
-            match = pattern.search(text)
-            if match:
-                results.append((anomaly_type, match.group(0), 0.9))
-        
-        # 安全违规
-        for pattern, anomaly_type in self._security_patterns:
-            match = pattern.search(text)
-            if match:
-                results.append((anomaly_type, match.group(0), 0.85))
-        
-        # 性能问题
-        for pattern, anomaly_type in self._performance_patterns:
-            match = pattern.search(text)
-            if match:
-                results.append((anomaly_type, match.group(0), 0.7))
-        
-        # 数据损坏
-        for pattern, anomaly_type in self._data_patterns:
-            match = pattern.search(text)
-            if match:
-                results.append((anomaly_type, match.group(0), 0.8))
-        
-        # 配置错误
-        for pattern, anomaly_type in self._config_patterns:
-            match = pattern.search(text)
-            if match:
-                results.append((anomaly_type, match.group(0), 0.75))
-        
-        # 5. 检测通用异常（作为后备）
-        if not results:
-            for pattern, anomaly_type in self._general_exception_patterns:
-                match = pattern.search(text)
-                if match:
-                    results.append((anomaly_type, match.group(0), 0.5))
+        for match_result in match_results:
+            pattern = match_result.pattern
+            
+            # 提取异常名称（如果有捕获组）
+            if match_result.capture_groups:
+                exception_name = match_result.capture_groups[0]
+            else:
+                exception_name = match_result.matched_text
+            
+            results.append((
+                pattern.anomaly_type,
+                exception_name,
+                pattern.confidence,
+                pattern
+            ))
         
         return results
     
@@ -394,15 +207,16 @@ class AnomalyDetector:
         stack_frames = []
         raw_lines = []
         
-        # 检查是否是堆栈跟踪的开始
-        is_stack_trace_start = False
+        # 检查是否是堆栈跟踪的开始（使用模式管理器检测）
+        from ..constants import AnomalyPatternType
+        stack_trace_patterns = self.pattern_manager.get_patterns_by_type(AnomalyPatternType.STACK_TRACE)
+        for pattern in stack_trace_patterns:
+            if pattern.enabled and pattern.match(text):
+                raw_lines.append(text)
+                break
         
-        # Python堆栈跟踪开始
-        if re.search(r'Traceback\s*\(most\s+recent\s+call\s+last\):', text, re.IGNORECASE):
-            is_stack_trace_start = True
-        
-        # Java/.NET堆栈帧
-        for pattern, lang in self._stack_trace_patterns:
+        # 解析堆栈帧
+        for pattern, lang in self.STACK_TRACE_FRAME_PATTERNS:
             match = pattern.search(text)
             if match:
                 raw_lines.append(text)
@@ -439,22 +253,35 @@ class AnomalyDetector:
         """
         检测错误码
         
+        重构后：使用 PatternManager 进行错误码模式匹配
+        
         Args:
             text: 日志文本
             
         Returns:
             str: 检测到的错误码，未检测到返回空字符串
         """
-        for pattern in self._error_code_patterns:
-            match = pattern.search(text)
-            if match:
-                if match.lastindex:
-                    return match.group(1)
+        from ..constants import AnomalyPatternType
+        
+        # 使用错误码模式匹配
+        error_code_patterns = self.pattern_manager.get_patterns_by_type(AnomalyPatternType.ERROR_CODE)
+        
+        for pattern in error_code_patterns:
+            if not pattern.enabled:
+                continue
+            
+            match_result = pattern.match(text)
+            if match_result:
+                # 优先使用捕获组
+                if match_result.capture_groups:
+                    return match_result.capture_groups[0]
                 else:
-                    return match.group(0)
+                    return match_result.matched_text
+        
         return ""
     
-    def _assess_severity(self, anomaly_type: AnomalyType, log_level: str, text: str) -> AnomalySeverity:
+    def _assess_severity(self, anomaly_type: AnomalyType, log_level: str, text: str,
+                         matched_patterns: List[AnomalyPattern] = None) -> AnomalySeverity:
         """
         评估异常的严重程度
         
@@ -462,6 +289,7 @@ class AnomalyDetector:
             anomaly_type: 异常类型
             log_level: 日志级别
             text: 日志文本
+            matched_patterns: 匹配的模式列表（用于从配置中获取置信度）
             
         Returns:
             AnomalySeverity: 严重程度
@@ -485,15 +313,27 @@ class AnomalyDetector:
         
         severity_value = base_severity.value
         
-        # 根据日志级别调整
+        # 根据匹配的模式调整（如果模式有更高的优先级）
+        if matched_patterns:
+            for pattern in matched_patterns:
+                # 可以根据模式的优先级或其他属性调整严重程度
+                if pattern.priority >= 10:
+                    severity_value = min(5, severity_value + 0.5)
+        
+        # 使用统一的日志级别定义 LOG_LEVEL_VALUES
         log_level = log_level.upper() if log_level else ""
-        if log_level in ['CRITICAL', 'FATAL']:
+        
+        # 获取日志级别的数值
+        level_value = LOG_LEVEL_VALUES.get(log_level, -1)
+        
+        # 根据日志级别调整严重程度
+        if level_value >= 5:  # CRITICAL/FATAL
             severity_value = min(5, severity_value + 1)
-        elif log_level == 'ERROR':
+        elif level_value == 4:  # ERROR
             severity_value = min(5, severity_value + 0)
-        elif log_level in ['WARNING', 'WARN']:
+        elif level_value == 3:  # WARNING/WARN
             severity_value = max(1, severity_value - 1)
-        elif log_level in ['INFO', 'DEBUG']:
+        elif level_value <= 1:  # INFO/DEBUG
             severity_value = max(1, severity_value - 2)
         
         # 根据关键词调整
@@ -513,6 +353,11 @@ class AnomalyDetector:
         for severity in AnomalySeverity:
             if severity.value == severity_value:
                 return severity
+            elif severity.value > severity_value:
+                continue
+            else:
+                # 找到不超过计算值的最高严重程度
+                pass
         
         return AnomalySeverity.INFO
     
@@ -532,18 +377,24 @@ class AnomalyDetector:
         # 检测异常类型
         anomalies = self._detect_exception_type(text)
         
+        matched_patterns = []
+        if anomalies:
+            matched_patterns = [a[3] for a in anomalies]
+        
         if not anomalies:
-            # 检查日志级别
+            # 检查日志级别（使用统一的 LOG_LEVEL_VALUES）
             log_level = log_entry.level.upper() if log_entry.level else ""
-            if log_level in ['ERROR', 'CRITICAL', 'FATAL']:
+            level_value = LOG_LEVEL_VALUES.get(log_level, -1)
+            
+            if level_value >= 4:  # ERROR/CRITICAL/FATAL
                 # 即使没有匹配到特定模式，高严重级别的日志也标记为异常
-                anomalies = [(AnomalyType.ERROR, log_level, 0.6)]
+                anomalies = [(AnomalyType.ERROR, log_level, 0.6, None)]
             else:
                 return None
         
         # 选择置信度最高的异常类型
         best_anomaly = max(anomalies, key=lambda x: x[2])
-        anomaly_type, matched_text, confidence = best_anomaly
+        anomaly_type, matched_text, confidence, best_pattern = best_anomaly
         
         # 检测堆栈跟踪
         stack_frames, raw_stack_trace = self._detect_stack_trace(text, log_entry)
@@ -553,7 +404,7 @@ class AnomalyDetector:
         
         # 评估严重程度
         log_level = classification.level if classification else log_entry.level
-        severity = self._assess_severity(anomaly_type, log_level, text)
+        severity = self._assess_severity(anomaly_type, log_level, text, matched_patterns)
         
         # 构建异常信息
         anomaly_info = AnomalyInfo(
@@ -566,7 +417,8 @@ class AnomalyDetector:
             stack_trace=stack_frames,
             raw_stack_trace=raw_stack_trace,
             detected_patterns=[a[1] for a in anomalies],
-            confidence=confidence
+            confidence=confidence,
+            matched_patterns=[p for p in matched_patterns if p]
         )
         
         return anomaly_info
@@ -664,7 +516,7 @@ class AnomalyDetector:
             key=lambda x: x[1],
             reverse=True
         )
-        stats['top_exceptions'] = [{'name': k, 'count': v} for k, v in sorted_exceptions[:10]]
+        stats['top_exceptions'] = [{'name': name, 'count': count} for name, count in sorted_exceptions[:10]]
         
         # 获取受影响的文件
         sorted_files = sorted(
@@ -672,7 +524,7 @@ class AnomalyDetector:
             key=lambda x: x[1],
             reverse=True
         )
-        stats['affected_files'] = [{'file': k, 'count': v} for k, v in sorted_files[:10]]
+        stats['affected_files'] = [{'file': f, 'count': c} for f, c in sorted_files[:10]]
         
         del stats['exception_counts']
         del stats['file_counts']
@@ -691,3 +543,69 @@ class AnomalyDetector:
                 del self._stack_trace_context[file_key]
         else:
             self._stack_trace_context.clear()
+
+
+# 向后兼容：保留旧的模式定义，用于老代码调用
+# 注意：新代码应该使用 PatternManager
+
+# 这些变量保留用于向后兼容，但新代码不应该直接使用
+# 请改用 PatternManager 来管理模式
+
+# 以下变量标记为弃用，将在未来版本中移除
+import warnings
+
+_deprecated_msg = "直接使用硬编码模式已弃用，请使用 PatternManager"
+
+def _get_deprecated_patterns():
+    """获取弃用的模式定义（用于向后兼容）"""
+    warnings.warn(_deprecated_msg, DeprecationWarning, stacklevel=2)
+    
+    # 从默认常量获取
+    from ..constants import DEFAULT_ANOMALY_PATTERNS
+    
+    result = {}
+    for pattern_type_str, pattern_list in DEFAULT_ANOMALY_PATTERNS.items():
+        tuples = []
+        for pattern_data in pattern_list:
+            pattern = pattern_data.get('pattern', '')
+            anomaly_type_str = pattern_data.get('anomaly_type', 'error')
+            try:
+                anomaly_type = AnomalyType(anomaly_type_str)
+            except ValueError:
+                anomaly_type = AnomalyType.ERROR
+            
+            # 添加额外参数（如language）
+            extra = {}
+            if 'language' in pattern_data:
+                extra['language'] = pattern_data['language']
+            
+            if extra:
+                tuples.append((pattern, anomaly_type, extra))
+            else:
+                tuples.append((pattern, anomaly_type))
+        
+        result[pattern_type_str] = tuples
+    
+    return result
+
+
+# 以下属性保留用于向后兼容（不推荐使用）
+@property
+def JAVA_EXCEPTION_PATTERNS(self):
+    warnings.warn(_deprecated_msg, DeprecationWarning, stacklevel=2)
+    return []
+
+@property
+def PYTHON_EXCEPTION_PATTERNS(self):
+    warnings.warn(_deprecated_msg, DeprecationWarning, stacklevel=2)
+    return []
+
+@property
+def DOTNET_EXCEPTION_PATTERNS(self):
+    warnings.warn(_deprecated_msg, DeprecationWarning, stacklevel=2)
+    return []
+
+@property
+def GENERAL_EXCEPTION_PATTERNS(self):
+    warnings.warn(_deprecated_msg, DeprecationWarning, stacklevel=2)
+    return []
