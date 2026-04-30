@@ -1,0 +1,42 @@
+# 日志异常智能分析告警系统 - 依赖配置
+
+# 配置文件解析
+pyyaml>=6.0
+
+# 定时任务
+schedule>=1.2.0
+
+# 数据处理与统计
+pandas>=2.0.0
+numpy>=1.24.0
+
+# 报表导出
+openpyxl>=3.1.0
+xlsxwriter>=3.1.0
+
+# HTTP请求（用于钉钉、企业微信、邮件等告警推送）
+requests>=2.31.0
+
+# 日期时间处理
+python-dateutil>=2.8.2
+
+# 命令行颜色输出
+colorama>=0.4.6
+
+# 文件实时监控
+watchdog>=3.0.0
+
+# 邮件发送
+smtplib  # Python标准库，无需安装
+
+# 命令行参数解析
+argparse  # Python标准库，无需安装
+
+# 日志处理
+logging  # Python标准库，无需安装
+
+# JSON处理
+json  # Python标准库，无需安装
+
+# 正则表达式
+re  # Python标准库，无需安装
